@@ -62,6 +62,22 @@ $$a = g \;-\; k\,|v|\,v \;+\; c\,(\omega \times v)$$
 
 The predictors never see this object. Only the simulator uses it.
 
+### How the aerodynamics get into MuJoCo
+Nothing in the scene XML turns on MuJoCo's air model, so the force is added by hand. Before every physics step (500 Hz), `Episode.run` writes it as an external force on the ball:
+
+```python
+self.d.xfrc_applied[self.ball, :3] = self.m.body_mass[self.ball] * self.aero_accel()
+mujoco.mj_step(self.m, self.d)
+```
+
+`aero_accel()` returns `Aero.accel(v) − g`, which is only the drag and Magnus part, because MuJoCo already applies gravity. MuJoCo then integrates this force together with contacts.
+
+MuJoCo does ship a fluid model (`density`/`viscosity` in `<option>`, and the per-geom `fluidshape="ellipsoid"` mode, which includes Magnus lift from the body's real angular velocity). Computing the force by hand instead lets each throw have its own random coefficients and an imposed spin vector, and it keeps the simulator's model identical to `rollout`'s.
+
+Notes:
+- The sampled mass only sets `k` and `c`. The force is multiplied by the model's ball mass, so the acceleration is correct, but the ball's inertia in contacts is the same on every throw.
+- The force is still applied after the catch. The ball is nearly still in the cup, so it is negligible there.
+
 ### `rollout(p, v, aero, dt, n)`
 This function integrates a point mass forward in time with **4th-order Runge-Kutta (RK4)** and returns arrays of positions and velocities. Two parts of the code use it:
 - `sample_throw`, to aim throws
@@ -75,14 +91,25 @@ Both predictors have the same interface: `reset()`, `observe(t, p)`, `ready`, an
 
 ### `BallisticPredictor`
 - Assumes **gravity only**: `p(t) = p0 + v·τ + ½·g·τ²`
-- Once it has `min_obs` (8) observations, it finds `p0` and `v` with **linear least squares** over all observations. Gravity is known, so it is subtracted from the data before the fit.
+- Once it has `min_obs` (8) observations, it finds `p0` and `v` with **linear least squares** over all observations. Gravity is known, so it is subtracted from the data before the fit, which leaves a problem that is linear in `p0` and `v`:
+  ```python
+  A = [1, τ]                # N×2, τ = t − t_first_obs
+  Y = p_obs − ½ τ² g        # N×3, one column per axis
+  [p0; v] = lstsq(A, Y)     # three independent line fits at once
+  ```
+- It re-fits on every new observation, so noise averages out as tracking goes on.
 - This is exact in a vacuum. With drag, the prediction is **biased**: the real ball falls short.
 
 ### `DragPredictor`
-- Fits a **local quadratic** (position, velocity, acceleration) to the last `window` (15) observations to estimate the ball's current state.
-- Estimates the drag constant from whatever acceleration is left after removing gravity, in the direction opposite the velocity:
+- Fits a **local quadratic** to the last `window` (15) observations, about 0.14 s, to estimate the ball's current state. Time is measured from *now* (`τ = t_i − t ≤ 0`), so the fitted coefficients are directly the current position, velocity and acceleration:
+  ```python
+  A = [1, τ, ½τ²]           # 15×3; a is free here, not fixed to g
+  [p_now; v_now; a_now] = lstsq(A, last 15 positions)
+  ```
+- Estimates the drag constant from whatever acceleration is left after removing gravity. Since `a − g = −k|v|v + c(ω×v)`, taking the dot product with `v` removes the Magnus term exactly (`ω×v ⊥ v`):
   $$k = \frac{-(a - g)\cdot v}{|v|^3}$$
-  It averages these estimates over time.
+  Each estimate is clamped to ≥ 0, and the `k` that gets used is the mean of all estimates so far.
+- Caveats: differentiating noisy positions twice over a short window makes each single estimate noisy, and the plain mean weights early estimates (made with little data) the same as later ones.
 - Rolls out a 2 s future path with `rollout` and that `k`, and stores the path on a time grid. `predict` then interpolates along that grid.
 - Spin is **not modeled**, so any curve caused by the Magnus force shows up as prediction error.
 
@@ -110,13 +137,35 @@ The planner chooses **when and where** to catch the ball.
 
 `DiffIK` converts "put the cup here, pointing this way" into joint motion. It works on its own kinematic copy of the arm (a separate `MjData`).
 
+### Why differential IK instead of positional IK
+- **The target moves every tick.** The prediction is refined throughout the flight. Diff IK takes one cheap step toward the current target instead of solving for a full configuration from scratch 100 times a second.
+- **Limits are built in.** Joint speed and position limits are constraints of each step. Positional IK returns a goal configuration that might be far away, and you'd still need to plan a legal, fast enough path to it.
+- **Continuous motion.** A 7-DoF arm has infinitely many IK solutions, and a fresh solve can jump to a different elbow or wrist branch. Diff IK always starts from the current `q`.
+- **Redundancy and singularities.** The 2 spare DoF are used for a pull toward `Q_HOME`, and the damping keeps the solution stable near singularities and for targets out of reach.
+- **The tradeoff:** diff IK is local and greedy, so it can get stuck near joint limits or take a poor path on large moves. Here the moves are short and the target keeps changing, so that is acceptable.
+
+### `step(p_des, z_des, dt)`
 - `fk(q)` returns the cup mouth position and the cup's axis direction (`z`).
-- `step(p_des, z_des, dt)` does the following:
-  - Builds a **5-row Jacobian**: 3 rows for position, plus 2 rows for rotation about the axes perpendicular to the cup axis. Spinning the cup about its own axis doesn't matter, so that direction is left out.
-  - Computes the desired motion as a P-controller: linear velocity `kp·(p_des − p)`, capped at `v_max`, and angular velocity `kr·(z × z_des)`.
-  - Solves for joint velocities with a **damped least-squares pseudo-inverse**: `Jᵀ(JJᵀ + λI)⁻¹`.
-  - Uses the 2 leftover degrees of freedom to pull the arm toward `Q_HOME` (null-space projection).
-  - Clips joint velocities to `QD_MAX` and joint angles to their limits, integrates, and returns the new joint targets.
+- Builds a **5-row Jacobian** `J`: 3 rows for position, plus the rotational Jacobian projected onto 2 axes `e1`, `e2` perpendicular to the cup axis. Spinning the cup about its own axis doesn't matter, so that direction is left out.
+- Computes the desired task velocity `err` as a P-controller: linear velocity `kp·(p_des − p)`, capped at `v_max`, and angular velocity `kr·(z × z_des)`.
+- Solves a **damped, weighted least-squares problem with box constraints** for the joint velocities:
+  $$\min_{\dot q}\; |W(J\dot q - err)|^2 + \mu\,|\dot q - \dot q_{home}|^2 + \lambda\,|\dot q|^2 \quad\text{s.t.}\quad \dot q_{lo} \le \dot q \le \dot q_{hi}$$
+  - `W` weights rotation at `w_rot = 0.5` relative to position.
+  - `μ` (1e-2) pulls the redundant DoF toward `Q_HOME` (`qd_home = 2·(Q_HOME − q)`). This replaces an explicit null-space projection.
+  - `λ` (1e-4) is the damping, Levenberg-Marquardt style.
+  - The bounds combine `±QD_MAX` with "don't cross a joint limit during this step": `(lo − q)/dt` and `(hi − q)/dt`.
+- Expanding the squares gives `H = JᵀW²J + (μ+λ)I` and `g = −(JᵀW²·err + μ·qd_home)`. Without the bounds the answer is `−H⁻¹g` (classic damped least squares). With them, it calls `box_qp`.
+- Integrates `q += qd·dt` and returns `q` as the joint targets. The final clip to the limits only guards against round-off.
+
+### `box_qp(H, g, lo, hi)`
+A small, dependency-free **primal active-set** solver for `min ½xᵀHx + gᵀx` subject to `lo ≤ x ≤ hi`:
+1. Start from the unconstrained solution clipped to the box. Variables on a bound become "active".
+2. Solve the reduced system for the free variables, with active ones held at their bounds.
+3. Step toward that solution. If a free variable hits a bound on the way, stop there, make it active, and repeat.
+4. At the free-set optimum, check each active bound's gradient (KKT multiplier). If one wants to move back into the box (`grad < 0` at the lower bound, `> 0` at the upper), release the worst one and repeat.
+5. When no active bound wants to leave, `x` is optimal.
+
+`H` is positive definite because `μ + λ > 0`, and with 7 variables it converges in a few iterations. This is better than clipping the damped least-squares solution: when one joint saturates, the other joints are re-optimized to make up for it.
 
 ---
 

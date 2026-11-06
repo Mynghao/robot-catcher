@@ -271,7 +271,7 @@ class DiffIK:
         R = self.d.site_xmat[self.site].reshape(3, 3)
         return self.d.site_xpos[self.site].copy(), R[:, 2].copy()
 
-    def step(self, p_des, z_des, dt, kp=12.0, kr=10.0, v_max=3.0):
+    def step(self, p_des, z_des, dt, kp=12.0, kr=10.0, v_max=3.0, q_ref=Q_HOME):
         p, z = self.fk()
         mujoco.mj_jacSite(self.m, self.d, self.jp, self.jr, self.site)
         Jp, Jr = self.jp[:, : self.nq], self.jr[:, : self.nq]
@@ -289,15 +289,18 @@ class DiffIK:
         # QP: min |W(J qd - err)|^2 + mu |qd - qd_home|^2 + lam |qd|^2
         #     s.t. joint speed limits and "don't cross a joint limit this step".
         W2 = np.diag([1.0, 1.0, 1.0, self.w_rot**2, self.w_rot**2])
-        qd_home = 2.0 * (Q_HOME - self.q)
+        qd_home = 2.0 * (q_ref - self.q)
         H = J.T @ W2 @ J + (self.mu + self.lam) * np.eye(self.nq)
         g = -(J.T @ W2 @ err + self.mu * qd_home)
         lo, hi = self.m.jnt_range[: self.nq].T
         qd_lo = np.maximum(-QD_MAX, (lo - self.q) / dt)
         qd_hi = np.minimum(QD_MAX, (hi - self.q) / dt)
-        qd = box_qp(H, g, qd_lo, qd_hi)
+        qd = self.solve_qp(H, g, qd_lo, qd_hi)
         self.q = np.clip(self.q + qd * dt, lo, hi)  # guards only against round-off
         return self.q
+
+    def solve_qp(self, H, g, lo, hi):
+        return box_qp(H, g, lo, hi)
 
 
 def sample_throw(rng, aero):
@@ -387,6 +390,10 @@ class Episode:
         if p_des is None:
             p_des, _ = self.ik.fk(Q_HOME)
             z_des = self.ik.fk(Q_HOME)[1]
+        self.command(p_des, z_des)
+
+    def command(self, p_des, z_des):
+        """Turn the cup target into joint commands (stage1_rrt.py routes this through a planner)."""
         self.d.ctrl[:] = self.ik.step(p_des, z_des, 1.0 / CTRL_HZ)
 
     def aero_accel(self):

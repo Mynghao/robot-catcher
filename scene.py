@@ -15,6 +15,9 @@ BALL_RADIUS = 0.033
 CUP_SOLREF = "0.01 1.5"  # contact time constant, damping ratio: softer/more damped absorbs more
 MAX_WALLS = 4
 SHOULDER = np.array([0.0, 0.0, 0.36])  # joint-2 location, used for reachability
+PILLAR_XY = np.array([0.60, 0.25])     # vertical obstacle next to the arm (optional, see load_model)
+PILLAR_RADIUS = 0.06
+PILLAR_HEIGHT = 2.0
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "iiwa14")
 _URDF = os.path.join(ASSETS, "iiwa14_no_collision.urdf")
@@ -77,7 +80,7 @@ def _cup_xml(n_panels=16):
     return "\n".join(parts)
 
 
-def build_xml():
+def build_xml(pillar=False):
     # Walls are mocap bodies placed per episode. They're visual only: stage2.py computes the
     # ball's wall bounces itself, so restitution is exact and per wall.
     walls = "\n".join(
@@ -86,6 +89,8 @@ def build_xml():
         for i in range(MAX_WALLS)
     )
     fmt = lambda a: " ".join(f"{x:.9g}" for x in a)
+    pillar_xml = (f'<geom name="pillar" type="cylinder" size="{PILLAR_RADIUS} {PILLAR_HEIGHT / 2}" '
+                  f'pos="{fmt(PILLAR_XY)} {PILLAR_HEIGHT / 2}" rgba="0.45 0.3 0.55 1"/>') if pillar else ""
     inertial = lambda d: (f'<inertial pos="{fmt(d["com"])}" mass="{d["mass"]}" '
                           f'diaginertia="{fmt(d["I"])}"/>')
     assets = "\n".join(f'<mesh name="link_{i}" file="link_{i}.obj"/>' for i in range(8))
@@ -121,6 +126,7 @@ def build_xml():
   <worldbody>
     <light pos="0 0 4" dir="0 0 -1"/>
     <geom name="floor" type="plane" size="6 6 0.1" rgba="0.8 0.8 0.8 1"/>
+    {pillar_xml}
     <body name="base">{inertial(_BASE)}<geom class="link" mesh="link_0" rgba="0.4 0.4 0.4 1"/>
     {arm}{ee}{close}
     </body>
@@ -136,5 +142,5 @@ def build_xml():
 """
 
 
-def load_model():
-    return mujoco.MjModel.from_xml_string(build_xml())
+def load_model(pillar=False):
+    return mujoco.MjModel.from_xml_string(build_xml(pillar))
