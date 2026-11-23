@@ -156,7 +156,13 @@ class DragPredictor:
         return pos, vel
 
 
-PREDICTORS = {"ballistic": BallisticPredictor, "drag": DragPredictor}
+def learned_predictor():
+    """The learned trajectory model. Imported on use so the other predictors don't need torch or a checkpoint."""
+    from learned_predictor import LearnedPredictor
+    return LearnedPredictor()
+
+
+PREDICTORS = {"ballistic": BallisticPredictor, "drag": DragPredictor, "learned": learned_predictor}
 
 class CatchPlanner:
     """Picks the earliest predicted point the cup can reach in time, and sticks with that time."""

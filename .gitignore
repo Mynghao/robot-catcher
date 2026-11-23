@@ -1,3 +1,7 @@
+.venv/
 __pycache__/
 *.pyc
-.venv/
+data/
+outputs/
+.pytest_cache/
+wandb/
