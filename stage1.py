@@ -326,6 +326,8 @@ def sample_throw(rng, aero):
 
 
 class Episode:
+    frame_every = 17    # physics steps per video frame: ~30 fps
+
     def __init__(self, model, predictor, rng, noise_std=0.0, blind_radius=0.0):
         self.blind_radius = blind_radius
         self.m, self.d = model, mujoco.MjData(model)
@@ -443,7 +445,7 @@ class Episode:
                     self.draw_overlay(viewer.user_scn)
                 viewer.sync()
                 time.sleep(8 * self.m.opt.timestep)
-            if renderer is not None and i % 17 == 0:  # ~30 fps
+            if renderer is not None and i % self.frame_every == 0:
                 renderer.update_scene(self.d, camera=frames["cam"])
                 self.draw_overlay(renderer.scene)
                 frames["img"].append(renderer.render())
