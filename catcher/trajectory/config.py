@@ -23,6 +23,7 @@ class TrajectoryConfig:
     n_patches: int = 64  # M
     patch_size: int = 32  # m
     use_normals: bool = False
+    object_fraction: float = 0.0  # share of patches reserved for boards and the pillar; 0 ignores the labels
     wall_layers: int = 2
 
     # Decoder (sections 4.2-4.5).
@@ -39,6 +40,10 @@ class TrajectoryConfig:
     weight_decay: float = 0.01
     lr_warmup_steps: int = 1000
     mse_warmup_steps: int = 1000
+    # beta-NLL: 0 is the plain NLL; 1 gives the mean squared-error gradients, however uncertain the model is.
+    nll_beta: float = 0.0
+    # Squared error on the mean for the whole run. Nothing downstream reads the variance, so it is left untrained.
+    mse_only: bool = False
     batch_size: int = 256
     grad_clip: float = 1.0
     # Departures from the plan's section 5, which keeps future tokens clean and samples t_now first.

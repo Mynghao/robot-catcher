@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
@@ -23,12 +23,24 @@ def farthest_point_sample(points: torch.Tensor, k: int) -> torch.Tensor:
 
 
 def build_wall_patches(points: torch.Tensor, cfg: TrajectoryConfig,
-                       normals: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+                       normals: torch.Tensor | None = None,
+                       is_object: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Group a room's point cloud (P, 3) in metres into patches.
 
     Returns patches (M, m, 3 or 6), relative to their centers and normalized, and
     centers (M, 3), normalized. Depends only on the room, so compute it once per room.
     """
+    if cfg.object_fraction > 0:
+        if is_object is None:
+            raise ValueError("cfg.object_fraction is set but no object labels were given")
+        n_obj = round(cfg.object_fraction * cfg.n_patches) if is_object.sum() >= cfg.patch_size else 0
+        parts = []
+        for group, n in ((is_object, n_obj), (~is_object, cfg.n_patches - n_obj)):
+            if n:
+                # Separate groups, so a board's patches contain only object points.
+                part_cfg = replace(cfg, n_patches=n, object_fraction=0.0)
+                parts.append(build_wall_patches(points[group], part_cfg, None if normals is None else normals[group]))
+        return torch.cat([p for p, _ in parts]), torch.cat([c for _, c in parts])
     points = points / cfg.length_scale
     centers = points[farthest_point_sample(points, cfg.n_patches)]
     neighbors = torch.cdist(centers, points).topk(cfg.patch_size, largest=False).indices

@@ -41,7 +41,8 @@ def load_split(root: Path | str, split: str, cfg: TrajectoryConfig, device: str 
     for room_id in unique:
         room = np.load(root / "rooms" / f"room_{room_id:04d}.npz")
         normals = torch.from_numpy(room["normals"]) if cfg.use_normals else None
-        p, c = build_wall_patches(torch.from_numpy(room["points"]), cfg, normals)
+        is_object = torch.from_numpy(room["is_object"]) if cfg.object_fraction > 0 else None
+        p, c = build_wall_patches(torch.from_numpy(room["points"]), cfg, normals, is_object)
         patches.append(p)
         centers.append(c)
     return Split(torch.from_numpy(data["positions"][keep]).to(device), torch.from_numpy(room_index).to(device),

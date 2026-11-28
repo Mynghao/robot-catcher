@@ -19,9 +19,11 @@ def future_predictions(pred: Prediction, cfg: TrajectoryConfig) -> Prediction:
     return Prediction(pred.mean[:, cfg.max_history - 1:], pred.logvar[:, cfg.max_history - 1:])
 
 
-def gaussian_nll(pred: Prediction, targets: torch.Tensor) -> torch.Tensor:
+def gaussian_nll(pred: Prediction, targets: torch.Tensor, beta: float = 0.0) -> torch.Tensor:
     """Summed over chunks, steps and axes, averaged over the batch. Constant term dropped."""
     per_term = 0.5 * ((targets - pred.mean).square() * torch.exp(-pred.logvar) + pred.logvar)
+    if beta > 0:
+        per_term = per_term * torch.exp(beta * pred.logvar.detach())
     return per_term.sum(dim=(1, 2, 3)).mean()
 
 
@@ -34,7 +36,7 @@ def teacher_forced_loss(model: TrajectoryModel, batch: WindowBatch, walls: torch
                         use_mse: bool = False) -> tuple[torch.Tensor, Prediction]:
     """walls are (B, M, d), already indexed per sample."""
     pred = future_predictions(model(batch.chunks, batch.time_offsets, batch.mask, walls, batch.p_now), model.cfg)
-    loss = mean_squared_error(pred, batch.targets) if use_mse else gaussian_nll(pred, batch.targets)
+    loss = mean_squared_error(pred, batch.targets) if use_mse else gaussian_nll(pred, batch.targets, model.cfg.nll_beta)
     return loss, pred
 
 
@@ -100,7 +102,7 @@ def fit(model: TrajectoryModel, split: Split, steps: int, noise_std: float, seed
         # Encode each room in the batch once, keeping gradients flowing into the wall encoder.
         present, inverse = split.room_index[throw].unique(return_inverse=True)
         walls = model.encode_walls(split.patches[present], split.centers[present])[inverse]
-        use_mse = step < cfg.mse_warmup_steps
+        use_mse = cfg.mse_only or step < cfg.mse_warmup_steps
         fraction = rollout_fraction_at(step, cfg)
         batch = with_rollout_tokens(model, batch, walls, fraction, generator)
         loss, pred = teacher_forced_loss(model, batch, walls, use_mse=use_mse)

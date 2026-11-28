@@ -15,7 +15,8 @@ import torch
 from catcher.room import Room, box_room
 from catcher.trajectory.config import TrajectoryConfig
 from catcher.trajectory.evaluate import rollout
-from catcher.trajectory.model import TrajectoryModel, build_wall_patches
+from catcher.trajectory.generate_main_rooms import wall_inputs
+from catcher.trajectory.model import TrajectoryModel
 from catcher.trajectory.windows import WindowBatch
 
 DEFAULT_CHECKPOINT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs", "trajectory", "e2", "model.pt")
@@ -32,8 +33,13 @@ def load_trajectory_model(path):
         raise FileNotFoundError(
             f"no trajectory model at {path}. Train one with scripts/generate_trajectories.py and "
             "scripts/train_trajectory.py, or set TRAJECTORY_CHECKPOINT.")
-    model = TrajectoryModel(TrajectoryConfig())
-    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True)["model"])
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    cfg = saved.get("cfg", {})
+    if "gravity" in cfg:
+        cfg = {**cfg, "gravity": tuple(cfg["gravity"])}
+    model = TrajectoryModel(TrajectoryConfig(**cfg))
+    model.load_state_dict(saved["model"])
+    model.no_walls = saved["config"].get("no_walls", False)    # trained with geometry blanked out
     return model.eval()
 
 
@@ -46,8 +52,9 @@ class LearnedPredictor:
         cfg = self.cfg = self.model.cfg
         block = cfg.future_chunks * cfg.chunk_len * cfg.dt
         self.blocks = int(np.ceil(horizon / block))
-        points = (room or default_room()).sample_point_cloud(cfg.n_points, np.random.default_rng(0))
-        patches, centers = build_wall_patches(torch.tensor(points, dtype=torch.float32), cfg)
+        patches, centers = wall_inputs(room or default_room(), cfg, np.random.default_rng(0))
+        if getattr(self.model, "no_walls", False):
+            patches, centers = torch.zeros_like(patches), torch.zeros_like(centers)
         with torch.no_grad():
             self.walls = self.model.encode_walls(patches[None], centers[None])
         self.reset()

@@ -59,6 +59,15 @@ def main():
     ap.add_argument("--history-sampling", default=TrajectoryConfig.history_sampling, choices=["balanced", "t_now_first"])
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    ap.add_argument("--patches", type=int, default=TrajectoryConfig.n_patches)
+    ap.add_argument("--normals", action="store_true", help="surface normals as point features")
+    ap.add_argument("--object-fraction", type=float, default=0.0, help="share of patches for boards and the pillar")
+    ap.add_argument("--nll-beta", type=float, default=0.0, help="beta-NLL: 1 trains the mean by squared error")
+    ap.add_argument("--mse", action="store_true", help="plain squared error on the mean; no variance")
+    ap.add_argument("--d-model", type=int, default=TrajectoryConfig.d_model)
+    ap.add_argument("--layers", type=int, default=TrajectoryConfig.decoder_layers, help="decoder layers")
+    ap.add_argument("--no-walls", action="store_true", help="ablation: blank out the room geometry")
+    ap.add_argument("--init", default=None, help="start from this checkpoint's weights")
     ap.add_argument("--name", required=True)
     ap.add_argument("--wandb", default="auto", choices=["auto", "online", "offline", "disabled"])
     ap.add_argument("--wandb-project", default="robot-catcher")
@@ -68,17 +77,31 @@ def main():
     out = Path("outputs/trajectory") / args.name
     out.mkdir(parents=True, exist_ok=True)
     cfg = TrajectoryConfig(obs_noise_std=args.noise, rollout_fraction=args.rollout_fraction,
-                           history_sampling=args.history_sampling)
+                           history_sampling=args.history_sampling, n_patches=args.patches,
+                           use_normals=args.normals, object_fraction=args.object_fraction,
+                           nll_beta=args.nll_beta, d_model=args.d_model, decoder_layers=args.layers,
+                           mse_only=args.mse)
     train = load_split(args.data, args.split, cfg, args.device)
     if args.per_room is not None:
         train = train.first_per_room(args.per_room)
     val = load_split(args.data, "val_throws", cfg, args.device)
     test = load_split(args.data, "test_rooms", cfg, args.device)
+    if args.no_walls:
+        for split in (train, val, test):
+            split.patches.zero_()
+            split.centers.zero_()
     print(f"{train.positions.shape[0]} throws in {train.patches.shape[0]} rooms", flush=True)
 
     run = start_wandb(args, cfg, out)
     torch.manual_seed(args.seed)
     model = TrajectoryModel(cfg).to(args.device)
+    if args.init:
+        weights = torch.load(args.init, map_location=args.device, weights_only=True)["model"]
+        key = "wall_encoder.point_mlp.0.weight"
+        extra = model.state_dict()[key].shape[1] - weights[key].shape[1]
+        if extra > 0:    # new normal features start with no effect
+            weights[key] = torch.nn.functional.pad(weights[key], (0, extra))
+        model.load_state_dict(weights)
     history = []
     start = time.time()
 
@@ -89,7 +112,7 @@ def main():
         if run is not None:
             run.log(eval_log(f"eval_{split_name}", scored), step=step)
         # Latest weights, so inference can run while training continues.
-        torch.save({"model": model.state_dict(), "config": vars(args), "step": step}, out / "latest.pt")
+        torch.save({"model": model.state_dict(), "config": vars(args), "cfg": asdict(cfg), "step": step}, out / "latest.pt")
         history.append({"step": step, "loss": loss, **{k: scored[k] for k in
                         ("teacher_forced_rmse", "one_chunk_rmse", "rollout_rmse", "coverage_90")}})
         print(f"step {step:6d}  loss {loss:9.2f}  teacher-forced {100 * scored['teacher_forced_rmse']:6.2f} cm  "
@@ -109,7 +132,7 @@ def main():
         scores["test_rooms"] = evaluate_split(model, test, args.noise)
         scores["test_rooms_full_history"] = evaluate_split(model, test, args.noise, full_history=True)
         scores["test_rooms_shuffled_walls"] = evaluate_split(model, test, args.noise, shuffle_walls=True)
-    torch.save({"model": model.state_dict(), "config": vars(args)}, out / "model.pt")
+    torch.save({"model": model.state_dict(), "config": vars(args), "cfg": asdict(cfg)}, out / "model.pt")
     (out / "metrics.json").write_text(json.dumps({"args": vars(args), "history": history, "scores": scores,
                                                   "seconds": time.time() - start}, indent=1))
     print("FINAL")
