@@ -1,0 +1,88 @@
+
+<mujoco model="wall_catching_iiwa14">
+  <compiler angle="degree" meshdir="../../../assets/iiwa14"/>
+  <asset><mesh name="link_0" file="link_0.obj"/>
+<mesh name="link_1" file="link_1.obj"/>
+<mesh name="link_2" file="link_2.obj"/>
+<mesh name="link_3" file="link_3.obj"/>
+<mesh name="link_4" file="link_4.obj"/>
+<mesh name="link_5" file="link_5.obj"/>
+<mesh name="link_6" file="link_6.obj"/>
+<mesh name="link_7" file="link_7.obj"/></asset>
+  <option timestep="0.002" integrator="implicitfast"/>
+  <visual><global offwidth="1280" offheight="720"/></visual>
+  <default>
+    <joint damping="2" armature="0.1"/>
+    <default class="link"><geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.95 0.45 0.1 1"/></default>
+    <default class="cup"><geom contype="0" conaffinity="0" rgba="0.2 0.4 0.9 0.6" mass="0.03"
+        solref="0.01 1.5" solimp="0.95 0.99 0.001" friction="1.0 0.02 0.001"/></default>
+  </default>
+  <worldbody>
+    
+    
+    <geom name="pillar" contype="0" conaffinity="0" type="cylinder" size="0.06 1.0" pos="0.6 0.25 1.0" rgba="0.45 0.3 0.55 1"/>
+    <body name="base"><inertial pos="-0.1 0 0.07" mass="5.0" diaginertia="0.05 0.06 0.03"/><geom class="link" mesh="link_0" rgba="0.4 0.4 0.4 1"/>
+    <body name="link1" pos="0 0 0.1575" quat="1 0 0 0" gravcomp="1">
+<inertial pos="0 -0.03 0.12" mass="5.76" diaginertia="0.033 0.0333 0.0123"/>
+<joint name="j1" axis="0 0 1" range="-170.0000 170.0000"/>
+<geom class="link" mesh="link_1"/>
+<body name="link2" pos="0 0 0.2025" quat="4.32978028e-17 4.32978028e-17 0.707106781 0.707106781" gravcomp="1">
+<inertial pos="0.0003 0.059 0.042" mass="6.35" diaginertia="0.0305 0.011 0.0304"/>
+<joint name="j2" axis="0 0 1" range="-120.0000 120.0000"/>
+<geom class="link" mesh="link_2"/>
+<body name="link3" pos="0 0.2045 0" quat="4.32978028e-17 4.32978028e-17 0.707106781 0.707106781" gravcomp="1">
+<inertial pos="0 0.03 0.13" mass="3.5" diaginertia="0.025 0.0238 0.0076"/>
+<joint name="j3" axis="0 0 1" range="-170.0000 170.0000"/>
+<geom class="link" mesh="link_3"/>
+<body name="link4" pos="0 0 0.2155" quat="0.707106781 0.707106781 0 0" gravcomp="1">
+<inertial pos="0 0.067 0.034" mass="3.5" diaginertia="0.017 0.006 0.0164"/>
+<joint name="j4" axis="0 0 1" range="-120.0000 120.0000"/>
+<geom class="link" mesh="link_4"/>
+<body name="link5" pos="0 0.1845 0" quat="4.32978028e-17 -4.32978028e-17 0.707106781 0.707106781" gravcomp="1">
+<inertial pos="0.0001 0.021 0.076" mass="3.5" diaginertia="0.01 0.0087 0.00449"/>
+<joint name="j5" axis="0 0 1" range="-170.0000 170.0000"/>
+<geom class="link" mesh="link_5"/>
+<body name="link6" pos="0 0 0.2155" quat="0.707106781 0.707106781 0 0" gravcomp="1">
+<inertial pos="0 0.0006 0.0004" mass="1.8" diaginertia="0.0049 0.0047 0.0036"/>
+<joint name="j6" axis="0 0 1" range="-120.0000 120.0000"/>
+<geom class="link" mesh="link_6"/>
+<body name="link7" pos="0 0.081 0" quat="4.32978028e-17 -4.32978028e-17 0.707106781 0.707106781" gravcomp="1">
+<inertial pos="0 0 0.02" mass="1.2" diaginertia="0.001 0.001 0.001"/>
+<joint name="j7" axis="0 0 1" range="-175.0000 175.0000"/>
+<geom class="link" mesh="link_7"/>
+<body name="cup" pos="0 0 0.045" gravcomp="1"><geom class="cup" type="cylinder" size="0.08600000000000001 0.003" pos="0 0 0.003"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0830 0.0000 0.066" euler="0 0 0.0000"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0767 0.0318 0.066" euler="0 0 0.3927"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0587 0.0587 0.066" euler="0 0 0.7854"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0318 0.0767 0.066" euler="0 0 1.1781"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0000 0.0830 0.066" euler="0 0 1.5708"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0318 0.0767 0.066" euler="0 0 1.9635"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0587 0.0587 0.066" euler="0 0 2.3562"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0767 0.0318 0.066" euler="0 0 2.7489"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0830 0.0000 0.066" euler="0 0 3.1416"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0767 -0.0318 0.066" euler="0 0 3.5343"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0587 -0.0587 0.066" euler="0 0 3.9270"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0318 -0.0767 0.066" euler="0 0 4.3197"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="-0.0000 -0.0830 0.066" euler="0 0 4.7124"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0318 -0.0767 0.066" euler="0 0 5.1051"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0587 -0.0587 0.066" euler="0 0 5.4978"/>
+<geom class="cup" type="box" size="0.003 0.0191 0.06" pos="0.0767 -0.0318 0.066" euler="0 0 5.8905"/>
+<site name="cup_mouth" pos="0 0 0.126" size="0.01"/>
+<site name="cup_bottom" pos="0 0 0.006" size="0.01"/></body>
+</body>
+</body>
+</body>
+</body>
+</body>
+</body>
+</body>
+
+    </body>
+    
+
+
+
+    
+  </worldbody>
+  
+</mujoco>
