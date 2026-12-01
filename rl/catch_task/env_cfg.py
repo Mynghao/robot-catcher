@@ -6,6 +6,7 @@ The action is a joint velocity, integrated into position targets and capped belo
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,6 +91,7 @@ class CatchCommand(CommandTerm):
     self.bodies = self.robot.find_bodies(LINK_BODIES, preserve_order=True)[0]
     self.radii = torch.tensor(CAPSULE_RADII, device=self.device)
     self.pillar = torch.tensor(PILLAR_XY, device=self.device)
+    self.qd_limit = torch.tensor(QD_LIMITS, device=self.device)
     for name in ("final_pos_error", "final_axis_cos", "success", "pillar_hit", "min_clearance"):
       self.metrics[name] = torch.zeros(self.num_envs, device=self.device)
 
@@ -158,6 +160,9 @@ class JointSpeedAction(ActionTerm):
     self.home = self._entity.data.default_joint_pos[:, self.ids].clone()
     self.target = self.home.clone()
     self.raw = torch.zeros(self.num_envs, 7, device=self.device)
+    # CATCH_HARD_LIMIT=1: keep the target within one step's travel of the actual joints, so the arm cannot
+    # fall behind and then sprint past its speed limits to catch up.
+    self.hard_limit = os.environ.get("CATCH_HARD_LIMIT") == "1"
 
   @property
   def action_dim(self) -> int:
@@ -173,6 +178,10 @@ class JointSpeedAction(ActionTerm):
     self.target = torch.minimum(
       torch.maximum(self.target + step, self.limits[..., 0]), self.limits[..., 1]
     )
+    if self.hard_limit:
+      q = self._entity.data.joint_pos[:, self.ids]
+      reach = self.speed * self._env.step_dt
+      self.target = torch.minimum(torch.maximum(self.target, q - reach), q + reach)
 
   def apply_actions(self) -> None:
     self._entity.set_joint_position_target(self.target, joint_ids=self.ids)

@@ -22,6 +22,7 @@ class WindowBatch:
     targets: torch.Tensor  # (B, N, C, 3) normalized offsets from p_now
     p_now: torch.Tensor  # (B, 3) last observed (possibly noisy) position, normalized
     room_index: torch.Tensor | None = None  # (B,) which room's wall tokens to use
+    path: torch.Tensor | None = None  # (B,) which predicted path each row is, when the model has several
 
 
 def sample_window_indices(num_steps: int, batch_size: int, cfg: TrajectoryConfig,

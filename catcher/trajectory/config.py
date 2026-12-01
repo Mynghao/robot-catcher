@@ -44,6 +44,10 @@ class TrajectoryConfig:
     nll_beta: float = 0.0
     # Squared error on the mean for the whole run. Nothing downstream reads the variance, so it is left untrained.
     mse_only: bool = False
+    # Distinct futures predicted per window. Above 1, each path is rolled out on its own, only the path closest
+    # to the truth is trained toward it (plus a little pull on the others), and a score says how likely each is.
+    n_paths: int = 1
+    path_spread: float = 0.05  # weight of the pull on paths that weren't closest; keeps unused paths alive
     batch_size: int = 256
     grad_clip: float = 1.0
     # Departures from the plan's section 5, which keeps future tokens clean and samples t_now first.

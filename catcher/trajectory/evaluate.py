@@ -16,8 +16,11 @@ CHI2_3D_90 = 6.25  # 0.9 quantile of the chi-squared distribution with 3 degrees
 
 @dataclass
 class Rollout:
-    mean: torch.Tensor  # (B, N, C, 3) normalized offsets from p_now
+    mean: torch.Tensor  # (B, N, C, 3) normalized offsets from p_now; the most likely path for a multi-path model
     logvar: torch.Tensor  # (B, N, C, 3)
+    paths: torch.Tensor | None = None  # (B, P, N, C, 3) every path of a multi-path model
+    probs: torch.Tensor | None = None  # (B, P) how likely the model thinks each path is
+    score: torch.Tensor | None = None  # (B,) one path's score, for rows that carry batch.path
 
 
 @torch.no_grad()
@@ -26,8 +29,20 @@ def rollout(model: TrajectoryModel, batch: WindowBatch, walls: torch.Tensor, sam
     """Predict N chunks from history alone. p_now stays the last observed position throughout.
 
     Each step appends the predicted mean, or a draw from the predicted Gaussian if sample=True.
+    A multi-path model rolls out each of its paths and returns the most likely one as the mean.
     """
     cfg = model.cfg
+    if cfg.n_paths > 1 and batch.path is None:
+        B, P = batch.chunks.shape[0], cfg.n_paths
+        rep = lambda x: x.repeat_interleave(P, 0)
+        each = WindowBatch(rep(batch.chunks), rep(batch.time_offsets), rep(batch.mask), rep(batch.targets),
+                           rep(batch.p_now), None, torch.arange(P, device=batch.chunks.device).repeat(B))
+        out = rollout(model, each, rep(walls), sample, generator)
+        paths = out.mean.view(B, P, *out.mean.shape[1:])
+        probs = torch.softmax(out.score.view(B, P), dim=1)
+        best = probs.argmax(1)
+        pick = lambda x: x.view(B, P, *x.shape[1:])[torch.arange(B), best]
+        return Rollout(pick(out.mean), pick(out.logvar), paths, probs)
     C, K, N = cfg.chunk_len, cfg.max_history, cfg.future_chunks
     chunks = batch.chunks.clone()
     offsets = batch.time_offsets.clone()
@@ -35,12 +50,15 @@ def rollout(model: TrajectoryModel, batch: WindowBatch, walls: torch.Tensor, sam
     chunks[:, K:] = 0.0
     offsets[:, K:] = 0.0
     mask[:, K:] = False
-    means, logvars = [], []
+    means, logvars, score = [], [], None
     for i in range(N):
         slot = K - 1 + i
         # Only slots up to `slot` are in view; causality makes the rest irrelevant.
-        pred = model(chunks[:, :slot + 1], offsets[:, :slot + 1], mask[:, :slot + 1], walls, batch.p_now)
+        pred = model(chunks[:, :slot + 1], offsets[:, :slot + 1], mask[:, :slot + 1], walls, batch.p_now,
+                     batch.path)
         mean, logvar = pred.mean[:, slot], pred.logvar[:, slot]
+        if i == 0 and pred.score is not None:
+            score = pred.score[:, slot]    # judged at t_now, from history alone
         means.append(mean)
         logvars.append(logvar)
         if i == N - 1:
@@ -52,7 +70,7 @@ def rollout(model: TrajectoryModel, batch: WindowBatch, walls: torch.Tensor, sam
         chunks[:, slot + 1] = batch.p_now[:, None] + offset
         offsets[:, slot + 1] = (i * C + 1) * cfg.dt
         mask[:, slot + 1] = True
-    return Rollout(torch.stack(means, dim=1), torch.stack(logvars, dim=1))
+    return Rollout(torch.stack(means, dim=1), torch.stack(logvars, dim=1), score=score)
 
 
 def sampled_rollouts(model: TrajectoryModel, batch: WindowBatch, walls: torch.Tensor, num_samples: int = 64,

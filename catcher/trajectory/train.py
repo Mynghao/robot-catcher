@@ -16,7 +16,8 @@ from .windows import WindowBatch, build_windows, sample_window_indices
 
 def future_predictions(pred: Prediction, cfg: TrajectoryConfig) -> Prediction:
     """The N predictions that have targets: slot K-1 predicts future chunk 0, and so on."""
-    return Prediction(pred.mean[:, cfg.max_history - 1:], pred.logvar[:, cfg.max_history - 1:])
+    score = None if pred.score is None else pred.score[:, cfg.max_history - 1]    # judged at t_now
+    return Prediction(pred.mean[:, cfg.max_history - 1:], pred.logvar[:, cfg.max_history - 1:], score)
 
 
 def gaussian_nll(pred: Prediction, targets: torch.Tensor, beta: float = 0.0) -> torch.Tensor:
@@ -32,10 +33,32 @@ def mean_squared_error(pred: Prediction, targets: torch.Tensor) -> torch.Tensor:
     return 0.5 * (targets - pred.mean).square().sum(dim=(1, 2, 3)).mean()
 
 
+def multi_path_loss(pred: Prediction, targets: torch.Tensor, cfg: TrajectoryConfig) -> torch.Tensor:
+    """Rows come in groups of cfg.n_paths, one per path of the same window. The closest path is trained toward
+    the truth, the others get a small pull (path_spread), and the score learns which path will be closest."""
+    P = cfg.n_paths
+    err = 0.5 * (targets - pred.mean).square().sum(dim=(1, 2, 3)).view(-1, P)
+    best = err.argmin(1)
+    pick = err.min(1).values + cfg.path_spread * err.mean(1)
+    return pick.mean() + torch.nn.functional.cross_entropy(pred.score.view(-1, P), best)
+
+
+def by_path(batch: WindowBatch, walls: torch.Tensor, n_paths: int) -> tuple[WindowBatch, torch.Tensor]:
+    """Each window repeated once per path, with the path number attached."""
+    rep = lambda x: x.repeat_interleave(n_paths, 0)
+    path = torch.arange(n_paths, device=batch.chunks.device).repeat(batch.chunks.shape[0])
+    room = None if batch.room_index is None else rep(batch.room_index)
+    return WindowBatch(rep(batch.chunks), rep(batch.time_offsets), rep(batch.mask), rep(batch.targets),
+                       rep(batch.p_now), room, path), rep(walls)
+
+
 def teacher_forced_loss(model: TrajectoryModel, batch: WindowBatch, walls: torch.Tensor,
                         use_mse: bool = False) -> tuple[torch.Tensor, Prediction]:
     """walls are (B, M, d), already indexed per sample."""
-    pred = future_predictions(model(batch.chunks, batch.time_offsets, batch.mask, walls, batch.p_now), model.cfg)
+    pred = future_predictions(model(batch.chunks, batch.time_offsets, batch.mask, walls, batch.p_now, batch.path),
+                              model.cfg)
+    if model.cfg.n_paths > 1:
+        return multi_path_loss(pred, batch.targets, model.cfg), pred
     loss = mean_squared_error(pred, batch.targets) if use_mse else gaussian_nll(pred, batch.targets, model.cfg.nll_beta)
     return loss, pred
 
@@ -76,11 +99,11 @@ def with_rollout_tokens(model: TrajectoryModel, batch: WindowBatch, walls: torch
     if not chosen.any():
         return batch
     subset = WindowBatch(batch.chunks[chosen], batch.time_offsets[chosen], batch.mask[chosen], batch.targets[chosen],
-                         batch.p_now[chosen])
+                         batch.p_now[chosen], None, None if batch.path is None else batch.path[chosen])
     predicted = rollout(model, subset, walls[chosen]).mean
     chunks = batch.chunks.clone()
     chunks[chosen, K:] = subset.p_now[:, None, None] + predicted[:, :N - 1]
-    return WindowBatch(chunks, batch.time_offsets, batch.mask, batch.targets, batch.p_now, batch.room_index)
+    return WindowBatch(chunks, batch.time_offsets, batch.mask, batch.targets, batch.p_now, batch.room_index, batch.path)
 
 
 def fit(model: TrajectoryModel, split: Split, steps: int, noise_std: float, seed: int = 0,
@@ -102,6 +125,8 @@ def fit(model: TrajectoryModel, split: Split, steps: int, noise_std: float, seed
         # Encode each room in the batch once, keeping gradients flowing into the wall encoder.
         present, inverse = split.room_index[throw].unique(return_inverse=True)
         walls = model.encode_walls(split.patches[present], split.centers[present])[inverse]
+        if cfg.n_paths > 1:
+            batch, walls = by_path(batch, walls, cfg.n_paths)
         use_mse = cfg.mse_only or step < cfg.mse_warmup_steps
         fraction = rollout_fraction_at(step, cfg)
         batch = with_rollout_tokens(model, batch, walls, fraction, generator)

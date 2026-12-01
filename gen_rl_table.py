@@ -4,6 +4,7 @@ Per throw (arrays over N throws):
   pos (T, 3)       true ball position every 0.02 s
   obs (T, 3)       the same with 5 mm noise
   pred (U, M, 3)   predicted positions at upd_t[j] + 0.05 * (1..M), made from noisy history only
+  pred_std (U, M, 3)  the model's own standard deviation for each of those (checkpoints only)
   t_enter, hits_board, hits_pillar
 Update j uses the first 10 + 5 j observations at 100 Hz, so it is available from upd_t[j] on.
 
@@ -74,21 +75,30 @@ def windows(history, cfg):
 
 
 @torch.no_grad()
-def predict(model, walls, obs, device):
-    """obs (B, STEPS, 3) -> (B, UPDATES, M, 3)."""
-    cfg, out = model.cfg, []
+def predict(model, walls, obs, device, with_std=False):
+    """obs (B, STEPS, 3) -> (B, UPDATES, M, 3), and the same shape of standard deviations if with_std.
+
+    Past the model's 0.5 s block, the rollout feeds its own means back in. Each later block starts from where
+    the last one ended, so its deviation adds (in quadrature) the deviation at the end of the previous block."""
+    cfg, out, stds = model.cfg, [], []
     for j in range(UPDATES):
         e = 10 + 5 * j
         path = obs[:, max(0, e - cfg.max_history * cfg.chunk_len) : e]
-        made = []
+        made, spread = [], []
         while sum(x.shape[1] for x in made) < M * STRIDE:
             batch = windows(path, cfg)
-            mean = rollout(model, batch, walls).mean.flatten(1, 2)
+            result = rollout(model, batch, walls)
+            mean = result.mean.flatten(1, 2)
+            own = torch.exp(0.5 * result.logvar.flatten(1, 2)) * cfg.length_scale
+            if spread:
+                own = torch.sqrt(own**2 + spread[-1][:, -1:] ** 2)
+            spread.append(own)
             new = (batch.p_now[:, None] + mean) * cfg.length_scale
             made.append(new)
             path = torch.cat([path, new], dim=1)[:, -cfg.max_history * cfg.chunk_len :]
         out.append(torch.cat(made, 1)[:, STRIDE - 1 : M * STRIDE : STRIDE])
-    return torch.stack(out, 1)
+        stds.append(torch.cat(spread, 1)[:, STRIDE - 1 : M * STRIDE : STRIDE])
+    return (torch.stack(out, 1), torch.stack(stds, 1)) if with_std else torch.stack(out, 1)
 
 
 def main():
@@ -101,14 +111,21 @@ def main():
     ap.add_argument("--seed", type=int, default=50)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--uncertain-only", action="store_true", help="keep throws that hit a board or the pillar")
     args = ap.parse_args()
     assert args.oracle + args.cloud + bool(args.checkpoint) == 1, "pass exactly one of --oracle, --cloud and --checkpoint"
     if args.checkpoint:
         model = load_trajectory_model(args.checkpoint).to(args.device)
         blank = model.no_walls
     cols = {k: [] for k in ("pos", "obs", "pred", "t_enter", "hits_board", "hits_pillar", "room")}
+    if args.checkpoint:
+        cols["pred_std"] = []
     with Pool() as pool:
         for i, room, throws, pred in pool.imap(build_room, [(i, args.seed, args.per_room, args.cloud) for i in range(args.rooms)]):
+            if args.uncertain_only:
+                keep = [n for n, t in enumerate(throws) if t[3] or t[4]]
+                throws = [throws[n] for n in keep]
+                pred = None if pred is None else pred[keep]
             if not throws:
                 continue
             fine, obs = (np.stack([t[k] for t in throws]) for k in (0, 1))
@@ -121,7 +138,9 @@ def main():
                     p, c = torch.zeros_like(p), torch.zeros_like(c)
                 with torch.no_grad():
                     walls = model.encode_walls(p[None].to(args.device), c[None].to(args.device)).expand(len(throws), -1, -1)
-                pred = predict(model, walls, torch.tensor(obs, dtype=torch.float32, device=args.device), args.device).cpu().numpy()
+                pred, std = (x.cpu().numpy() for x in predict(
+                    model, walls, torch.tensor(obs, dtype=torch.float32, device=args.device), args.device, with_std=True))
+                cols["pred_std"].append(std)
             cols["pos"].append(fine[:, ::2]); cols["obs"].append(obs[:, ::2]); cols["pred"].append(pred)
             for k, v in (("t_enter", 2), ("hits_board", 3), ("hits_pillar", 4)):
                 cols[k].append(np.array([t[v] for t in throws]))

@@ -136,6 +136,7 @@ class DecoderBlock(nn.Module):
 class Prediction:
     mean: torch.Tensor  # (B, S, C, 3) next-chunk mean, normalized offset from p_now
     logvar: torch.Tensor  # (B, S, C, 3)
+    score: torch.Tensor | None = None  # (B, S) how likely this row's path is, when the model has several
 
 
 class TrajectoryModel(nn.Module):
@@ -149,6 +150,9 @@ class TrajectoryModel(nn.Module):
         self.blocks = nn.ModuleList(DecoderBlock(cfg) for _ in range(cfg.decoder_layers))
         self.norm = nn.LayerNorm(cfg.d_model)
         self.head = nn.Linear(cfg.d_model, 6 * cfg.chunk_len)
+        if cfg.n_paths > 1:
+            self.path_embedding = nn.Embedding(cfg.n_paths, cfg.d_model)
+            self.score_head = nn.Linear(cfg.d_model, 1)
         self.register_buffer("causal", torch.tril(torch.ones(cfg.num_tokens, cfg.num_tokens, dtype=torch.bool)),
                              persistent=False)
         # Next-chunk steps, in seconds after a chunk's last position, for the physics residual.
@@ -179,11 +183,12 @@ class TrajectoryModel(nn.Module):
         return future - p_now[:, None, None]
 
     def forward(self, chunks: torch.Tensor, time_offsets: torch.Tensor, mask: torch.Tensor, walls: torch.Tensor,
-                p_now: torch.Tensor | None = None) -> Prediction:
+                p_now: torch.Tensor | None = None, path: torch.Tensor | None = None) -> Prediction:
         """Predict each slot's next chunk.
 
         chunks (B, S, C, 3), time_offsets (B, S), mask (B, S), walls (B, M, d).
         p_now (B, 3) is only needed when cfg.physics_residual is on.
+        path (B,) picks which of cfg.n_paths futures each row predicts.
         """
         S = chunks.shape[1]
         # Valid tokens attend to themselves and earlier valid tokens. Every token keeps
@@ -191,10 +196,14 @@ class TrajectoryModel(nn.Module):
         self_mask = self.causal[:S, :S][None, None] & mask[:, None, None, :]
         self_mask = self_mask | torch.eye(S, dtype=torch.bool, device=mask.device)[None, None]
         x = self._embed_chunks(chunks, time_offsets, mask)
+        if path is not None:
+            x = x + self.path_embedding(path)[:, None]
         for block in self.blocks:
             x = block(x, walls, self_mask)
-        out = self.head(self.norm(x)).view(chunks.shape[0], S, self.cfg.chunk_len, 6)
+        x = self.norm(x)
+        out = self.head(x).view(chunks.shape[0], S, self.cfg.chunk_len, 6)
+        score = self.score_head(x)[..., 0] if path is not None else None
         mean, logvar = out[..., :3], out[..., 3:]
         if self.cfg.physics_residual:
             mean = mean + self._ballistic_offset(chunks, p_now)
-        return Prediction(mean, logvar.clamp(self.cfg.logvar_min, self.cfg.logvar_max))
+        return Prediction(mean, logvar.clamp(self.cfg.logvar_min, self.cfg.logvar_max), score)

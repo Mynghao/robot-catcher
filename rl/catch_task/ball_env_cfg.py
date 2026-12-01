@@ -18,7 +18,9 @@ import numpy as np
 import torch
 
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
+from mjlab.envs.mdp.events import reset_joints_by_offset
 from mjlab.managers.command_manager import CommandTermCfg
+from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
@@ -53,6 +55,11 @@ class BallCommand(CatchCommand):
   def __init__(self, cfg: BallCommandCfg, env: ManagerBasedRlEnv):
     super().__init__(cfg, env)
     self.stream = os.environ.get("CATCH_STREAM")
+    # CATCH_STD=1: the policy also sees the predictor's own standard deviation (tables with pred_std only).
+    self.use_std = os.environ.get("CATCH_STD") == "1"
+    self.keys = ("pos", "obs", "pred", "pred_std") if self.use_std else ("pos", "obs", "pred")
+    # CATCH_LAG=k: the policy sees the ball, and the predictions, k steps (20 ms each) late, as from a camera.
+    self.lag = int(os.environ.get("CATCH_LAG", "0"))
     self.shards: dict[str, dict[str, torch.Tensor]] = {}
     self.serials: dict[str, int] = {}
     self.buffer: dict[str, torch.Tensor] = {}
@@ -63,10 +70,11 @@ class BallCommand(CatchCommand):
       self.refresh()
     else:
       table = np.load(os.environ.get("CATCH_TABLE", ASSETS / "rl_table.npz"))
-      self.buffer = {k: torch.tensor(table[k], device=self.device) for k in ("pos", "obs", "pred")}
+      self.buffer = {k: torch.tensor(table[k], device=self.device) for k in self.keys}
       self.upd_t = torch.tensor(table["upd_t"], device=self.device)
     n, dev = self.num_envs, self.device
-    self.pos, self.obs, self.pred = (self.buffer[k][torch.zeros(n, dtype=torch.long, device=dev)] for k in ("pos", "obs", "pred"))
+    for k in self.keys:
+      setattr(self, k, self.buffer[k][torch.zeros(n, dtype=torch.long, device=dev)])
     self.steps = self.pos.shape[1]
     self.vel = torch.zeros_like(self.pos)
     self.reachable = torch.zeros(n, self.steps, dtype=torch.bool, device=dev)
@@ -89,12 +97,12 @@ class BallCommand(CatchCommand):
       if self.serials.get(path.name) == stamp:
         continue
       with np.load(path) as f:
-        new = {k: torch.tensor(f[k], device=self.device) for k in ("pos", "obs", "pred")}
+        new = {k: torch.tensor(f[k], device=self.device) for k in self.keys}
         self.upd_t = torch.tensor(f["upd_t"], device=self.device)
       self.serials[path.name] = stamp
       self.new_throws += len(new["pos"])
       self.shards[path.name] = new
-    self.buffer = {k: torch.cat([s[k] for s in self.shards.values()]) for k in ("pos", "obs", "pred")}
+    self.buffer = {k: torch.cat([s[k] for s in self.shards.values()]) for k in self.keys}
 
   def k(self) -> torch.Tensor:
     return self._env.episode_length_buf.clamp(max=self.steps - 1)
@@ -105,13 +113,20 @@ class BallCommand(CatchCommand):
   def ball(self, table: torch.Tensor) -> torch.Tensor:
     return table[self.idx, self.k()]
 
-  def predicted(self) -> tuple[torch.Tensor, torch.Tensor]:
-    """Predicted ball positions (N, L, 3) at now + LEADS, and whether a prediction exists yet."""
+  def observed(self) -> torch.Tensor:
+    """The noisy ball position as the policy sees it, CATCH_LAG steps late."""
+    return self.obs[self.idx, (self.k() - self.lag).clamp(min=0)]
+
+  def predicted(self, table: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Predicted ball positions (N, L, 3) at now + LEADS, and whether a prediction exists yet.
+
+    table: another array shaped like pred to read the same way, such as pred_std."""
     t = self._env.episode_length_buf * self._env.step_dt
-    j = torch.searchsorted(self.upd_t, t + 1e-4, right=True) - 1
+    # An update is seen CATCH_LAG steps after it is made; lead times stay relative to now.
+    j = torch.searchsorted(self.upd_t, t - self.lag * self._env.step_dt + 1e-4, right=True) - 1
     ready = j >= 0
     j = j.clamp(0, len(self.upd_t) - 1)
-    P = self.pred[self.idx, j]
+    P = (self.pred if table is None else table)[self.idx, j]
     x = ((t - self.upd_t[j])[:, None] + self.leads) / PRED_DT - 1.0
     x = x.clamp(0, P.shape[1] - 1)
     lo = x.floor().long().clamp(max=P.shape[1] - 2)
@@ -163,7 +178,7 @@ class BallCommand(CatchCommand):
 
   def _resample_command(self, env_ids: torch.Tensor) -> None:
     pick = torch.randint(len(self.buffer["pos"]), (len(env_ids),), device=self.device)
-    for k in ("pos", "obs", "pred"):
+    for k in self.keys:
       getattr(self, k)[env_ids] = self.buffer[k][pick]
     pos = self.pos[env_ids]
     vel = torch.zeros_like(pos)
@@ -194,8 +209,13 @@ def obs_ball(env: ManagerBasedRlEnv) -> torch.Tensor:
   pos, axis = c.cup()
   path, ready = c.predicted()
   rel = (path - pos[:, None]) * ready[:, None, None]
-  ball = c.ball(c.obs)
-  return torch.cat([pos, axis, ball, ball - pos, rel.flatten(1), ready.float().unsqueeze(-1), c.t_left().unsqueeze(-1)], dim=-1)
+  ball = c.observed()
+  parts = [pos, axis, ball, ball - pos, rel.flatten(1), ready.float().unsqueeze(-1), c.t_left().unsqueeze(-1)]
+  if c.use_std:
+    std, _ = c.predicted(c.pred_std)
+    # log10 of the deviation in metres, so 1 cm and 30 cm are both readable; 0 before the first prediction.
+    parts.append((torch.log10(std.clamp_min(1e-3)) * ready[:, None, None]).flatten(1))
+  return torch.cat(parts, dim=-1)
 
 
 def obs_true_future(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -226,6 +246,31 @@ def term_throw_over(env: ManagerBasedRlEnv) -> torch.Tensor:
   c = _cmd(env)
   ahead = c.reachable[c.idx] & (c.step_times[None] + 3 >= c.k()[:, None])
   return ~ahead.any(dim=1) | (env.episode_length_buf >= c.steps - 1)
+
+
+def rew_overspeed(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """How far joints go past their speed limits, as fractions of the limit, summed."""
+  c = _cmd(env)
+  return (c.robot.data.joint_vel[:, :7].abs() / c.qd_limit - 1).clamp_min(0).sum(-1)
+
+
+def rew_move(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Joint speeds squared, as fractions of their limits: a cost on moving, so committing early costs something."""
+  c = _cmd(env)
+  return (c.robot.data.joint_vel[:, :7] / c.qd_limit).square().sum(-1)
+
+
+def rew_confident(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Cup near the predicted path, counted in proportion to the prediction's confidence there.
+
+  Uses only what the policy sees. A confident prediction makes being off it costly; an unsure one doesn't."""
+  c = _cmd(env)
+  pos, _ = c.cup()
+  path, ready = c.predicted()
+  std, _ = c.predicted(c.pred_std)
+  close = torch.exp(-(((path - pos[:, None]).norm(dim=-1) / 0.2) ** 2))
+  trust = 1.0 / (1.0 + (std.norm(dim=-1) / 0.05) ** 2)
+  return (close * trust).max(dim=1).values * ready
 
 
 def rew_floor(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -265,6 +310,16 @@ def catch_ball_env_cfg() -> ManagerBasedRlEnvCfg:
     "throw_over": TerminationTermCfg(func=term_throw_over),
   }
   cfg.episode_length_s = 2.0
+  # Options for the uncertainty study, all off unless set.
+  if os.environ.get("CATCH_RESET_HOME") == "1":
+    cfg.events = {"home": EventTermCfg(func=reset_joints_by_offset, mode="reset",
+                                       params={"position_range": (0.0, 0.0), "velocity_range": (0.0, 0.0)})}
+  if os.environ.get("CATCH_HARD_LIMIT") == "1":
+    cfg.rewards["overspeed"] = RewardTermCfg(func=rew_overspeed, weight=-1.0)
+  if float(os.environ.get("CATCH_MOVE_COST", "0")) > 0:
+    cfg.rewards["move"] = RewardTermCfg(func=rew_move, weight=-float(os.environ["CATCH_MOVE_COST"]))
+  if float(os.environ.get("CATCH_CONFIDENT", "0")) > 0:
+    cfg.rewards["confident"] = RewardTermCfg(func=rew_confident, weight=float(os.environ["CATCH_CONFIDENT"]))
   return cfg
 
 

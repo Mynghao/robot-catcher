@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--object-fraction", type=float, default=0.0, help="share of patches for boards and the pillar")
     ap.add_argument("--nll-beta", type=float, default=0.0, help="beta-NLL: 1 trains the mean by squared error")
     ap.add_argument("--mse", action="store_true", help="plain squared error on the mean; no variance")
+    ap.add_argument("--paths", type=int, default=1, help="distinct futures per window (closest-path training)")
     ap.add_argument("--d-model", type=int, default=TrajectoryConfig.d_model)
     ap.add_argument("--layers", type=int, default=TrajectoryConfig.decoder_layers, help="decoder layers")
     ap.add_argument("--no-walls", action="store_true", help="ablation: blank out the room geometry")
@@ -80,7 +81,7 @@ def main():
                            history_sampling=args.history_sampling, n_patches=args.patches,
                            use_normals=args.normals, object_fraction=args.object_fraction,
                            nll_beta=args.nll_beta, d_model=args.d_model, decoder_layers=args.layers,
-                           mse_only=args.mse)
+                           mse_only=args.mse, n_paths=args.paths)
     train = load_split(args.data, args.split, cfg, args.device)
     if args.per_room is not None:
         train = train.first_per_room(args.per_room)
@@ -101,7 +102,9 @@ def main():
         extra = model.state_dict()[key].shape[1] - weights[key].shape[1]
         if extra > 0:    # new normal features start with no effect
             weights[key] = torch.nn.functional.pad(weights[key], (0, extra))
-        model.load_state_dict(weights)
+        missing, unexpected = model.load_state_dict(weights, strict=False)
+        new = ("path_embedding.", "score_head.")    # layers the multi-path model adds; they start fresh
+        assert not unexpected and all(k.startswith(new) for k in missing), (missing, unexpected)
     history = []
     start = time.time()
 
