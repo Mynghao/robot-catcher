@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -13,7 +15,7 @@ from catcher.trajectory.train import (
     teacher_forced_loss,
     with_rollout_tokens,
 )
-from catcher.trajectory.windows import build_windows, sample_window_indices
+from catcher.trajectory.windows import build_windows, sample_noise_std, sample_window_indices
 
 CFG = TrajectoryConfig()
 GRAVITY = torch.tensor(CFG.gravity)
@@ -101,6 +103,40 @@ def test_index_sampling_stays_in_bounds():
     assert t_now.min() == 9 and t_now.max() == 49
     assert h.min() == 2 and h.max() == 10
     assert (h * CFG.chunk_len <= t_now + 1).all()
+
+
+def test_each_window_can_have_its_own_noise():
+    sigma = torch.tensor([0.0, 0.01, 0.0, 0.03])
+    n = 400  # copies of each row, to measure the spread
+    positions = parabolas(4).repeat_interleave(n, dim=0)
+    t_now, h = torch.full((4 * n,), 40), torch.full((4 * n,), 5)
+    clean = build_windows(positions, t_now, h, CFG)
+    noisy = build_windows(positions, t_now, h, CFG, noise_std=sigma.repeat_interleave(n),
+                          generator=torch.Generator().manual_seed(0))
+    K = CFG.max_history
+    shift = ((noisy.chunks[:, K - 5:K] - clean.chunks[:, K - 5:K]) * CFG.length_scale).view(4, -1)
+    assert shift[0].abs().max() == 0 and shift[2].abs().max() == 0  # windows without noise are untouched
+    assert shift[1].std() == pytest.approx(0.01, rel=0.03)
+    assert shift[3].std() == pytest.approx(0.03, rel=0.03)
+    np.testing.assert_array_equal(noisy.chunks[:, K:], clean.chunks[:, K:])
+    # Every sigma zero is the same as no noise at all, and draws nothing from the generator.
+    generator = torch.Generator().manual_seed(0)
+    same = build_windows(positions, t_now, h, CFG, noise_std=torch.zeros(4 * n), generator=generator)
+    np.testing.assert_array_equal(same.chunks, clean.chunks)
+    assert torch.rand(1, generator=generator) == torch.rand(1, generator=torch.Generator().manual_seed(0))
+
+
+def test_noise_sizes_are_drawn_over_the_range():
+    cfg = replace(CFG, obs_noise_std=0.005)
+    assert sample_noise_std(8, cfg) == 0.005  # no range: the one size, for every window
+    cfg = replace(CFG, obs_noise_low=0.001, obs_noise_high=0.03, obs_noise_clean_share=0.2)
+    sigma = sample_noise_std(40000, cfg, torch.Generator().manual_seed(0))
+    noisy = sigma[sigma > 0]
+    assert (sigma == 0).float().mean() == pytest.approx(0.2, abs=0.01)
+    assert noisy.min() >= 0.001 and noisy.max() <= 0.03
+    # Even in log(sigma): half the noisy windows lie below the geometric middle of the range.
+    assert noisy.median() == pytest.approx((0.001 * 0.03) ** 0.5, rel=0.05)
+    assert ((noisy > 0.001) & (noisy < 0.002)).float().mean() == pytest.approx(((noisy > 0.01) & (noisy < 0.02)).float().mean(), abs=0.01)
 
 
 def test_noise_only_touches_history():
@@ -322,3 +358,85 @@ def test_training_step_updates_everything_and_lowers_loss():
     assert losses[-1] < losses[0]
     frozen = [k for k, v in m.state_dict().items() if torch.equal(v, before[k])]
     assert not frozen, frozen
+
+
+def test_position_features_make_attention_distance_aware():
+    from catcher.trajectory.model import position_features
+    a = torch.tensor([[0.10, -0.40, 0.30]])
+    features = position_features(a, 8)
+    assert features.shape == (1, 48)
+    # The dot product of two positions' features depends only on their separation, and peaks at zero.
+    near = position_features(a + 0.01, 8)
+    far = position_features(a + 0.30, 8)
+    assert (features * features).sum() == pytest.approx(24.0, abs=1e-4)
+    assert (features * near).sum() > (features * far).sum()
+    shifted = position_features(a + 0.7, 8), position_features(a + 0.71, 8)
+    assert (shifted[0] * shifted[1]).sum().item() == pytest.approx((features * near).sum().item(), abs=1e-3)
+
+
+def test_model_with_position_features_runs_and_keeps_causality():
+    cfg = TrajectoryConfig(position_frequencies=8, patch_centers="density")
+    torch.manual_seed(0)
+    m = TrajectoryModel(cfg).eval()
+    cloud = room_cloud()
+    patches, centers = build_wall_patches(cloud, cfg)
+    with torch.no_grad():
+        w = m.encode_walls(patches[None], centers[None]).expand(3, -1, -1)
+        positions = parabolas(3)
+        b = build_windows(positions, torch.full((3,), 40), torch.full((3,), 5), cfg)
+        r = rollout(m, b, w)
+        chunks = b.chunks.clone()
+        chunks[:, cfg.max_history:] = b.p_now[:, None, None] + r.mean[:, :cfg.future_chunks - 1]
+        tf = future_predictions(m(chunks, b.time_offsets, b.mask, w), cfg)
+    np.testing.assert_allclose(tf.mean, r.mean, atol=1e-5)
+
+
+def test_beta_nll_restores_the_pull_on_uncertain_means():
+    from catcher.trajectory.model import Prediction
+    targets = torch.zeros(1, 1, 1, 3)
+
+    def mean_gradient(sigma: float, beta: float) -> float:
+        mean = torch.full((1, 1, 1, 3), 0.1, requires_grad=True)
+        logvar = torch.full((1, 1, 1, 3), 2 * np.log(sigma), dtype=torch.float32, requires_grad=True)
+        gaussian_nll(Prediction(mean, logvar), targets, beta).backward()
+        return mean.grad[0, 0, 0, 0].item()
+
+    # Plain NLL: 100x the sigma means 10,000x less pull on the mean. With beta = 0.5, 100x less.
+    assert mean_gradient(0.01, 0.0) / mean_gradient(1.0, 0.0) == pytest.approx(1e4, rel=1e-3)
+    assert mean_gradient(0.01, 0.5) / mean_gradient(1.0, 0.5) == pytest.approx(1e2, rel=1e-3)
+    # beta = 0 is exactly the plain loss, and the weight itself carries no gradient.
+    mean, logvar = torch.zeros(1, 1, 1, 3), torch.full((1, 1, 1, 3), -2.0, requires_grad=True)
+    gaussian_nll(Prediction(mean, logvar), targets, 0.5).backward()
+    assert logvar.grad[0, 0, 0, 0].item() == pytest.approx(0.5 * np.exp(-1.0), rel=1e-5)
+
+
+def test_physics_residual_rollout_matches_forward_and_extends_free_flight():
+    """With the residual on, the cached rollout must still agree with forward(), and an untrained
+    network (zero correction) must already roll a parabola out exactly."""
+    cfg = TrajectoryConfig(physics_residual=True)
+    torch.manual_seed(0)
+    m = TrajectoryModel(cfg).eval()
+    positions = parabolas(3)
+    b = build_windows(positions, torch.full((3,), 40), torch.full((3,), 5), cfg)
+    w = torch.randn(3, cfg.n_patches, cfg.d_model)
+    r = rollout(m, b, w)
+    chunks = b.chunks.clone()
+    chunks[:, cfg.max_history:] = b.p_now[:, None, None] + r.mean[:, :cfg.future_chunks - 1]
+    with torch.no_grad():
+        tf = future_predictions(m(chunks, b.time_offsets, b.mask, w, b.p_now), cfg)
+    np.testing.assert_allclose(tf.mean, r.mean, atol=1e-5)
+    # The correction starts at zero, so a fresh model rolls a parabola out exactly while its
+    # predicted uncertainty is still free to vary.
+    fresh = TrajectoryModel(cfg).eval()
+    result = rollout(fresh, b, w)
+    assert position_rmse(result.mean, b.targets, cfg).max() < 2e-4  # under 0.2 mm over 0.5 s
+    assert result.logvar.std() > 0
+
+    # A corrected chunk is still a clean arc: whatever the correction, second differences are gravity's.
+    torch.nn.init.normal_(fresh.head.weight, std=0.05)
+    with torch.no_grad():
+        pred = future_predictions(fresh(b.chunks, b.time_offsets, b.mask, w, b.p_now), cfg).mean
+    bend = pred[:, :, 2:] - 2 * pred[:, :, 1:-1] + pred[:, :, :-2]
+    gravity_bend = torch.tensor(cfg.gravity) * cfg.dt**2 / cfg.length_scale
+    np.testing.assert_allclose(bend, gravity_bend.expand_as(bend), atol=2e-6)
+    assert (pred - future_predictions(m(b.chunks, b.time_offsets, b.mask, w, b.p_now), cfg).mean).abs().max() > 1e-3

@@ -1,7 +1,7 @@
 """Room geometry: flat rectangular panels with per-surface bounce materials.
 
-Everything in the scene (floor, walls, ceiling, free-standing boards) is a
-`Panel`: a bounded rectangle in 3D. The same `Room` object drives the NumPy
+Flat surfaces (floor, walls, ceiling, boards, box faces) are `Panel`s: bounded
+rectangles in 3D. A room can also hold `Sphere`s and `TriangleMesh`es. The same `Room` object drives the NumPy
 ball simulator, the MuJoCo scene, and point-cloud sampling for the model, so
 there is one source of truth for geometry.
 
@@ -81,11 +81,56 @@ PANEL_VECTOR_DIM = 13
 
 
 @dataclass
+class Sphere:
+    """A solid ball-shaped obstacle. The simulated ball bounces off its outside."""
+
+    name: str
+    center: np.ndarray
+    radius: float
+    material: Material
+
+    def __post_init__(self):
+        self.center = np.asarray(self.center, dtype=float)
+
+    @property
+    def area(self) -> float:
+        return 4.0 * np.pi * self.radius**2
+
+
+@dataclass
+class TriangleMesh:
+    """A triangle mesh obstacle. Faces are two-sided for collisions."""
+
+    name: str
+    vertices: np.ndarray  # (V, 3)
+    faces: np.ndarray  # (F, 3) vertex indices, counter-clockwise seen from outside
+    material: Material
+
+    def __post_init__(self):
+        self.vertices = np.asarray(self.vertices, dtype=float)
+        self.faces = np.asarray(self.faces, dtype=int)
+
+    @property
+    def triangles(self) -> np.ndarray:
+        """Corner positions, (F, 3, 3)."""
+        return self.vertices[self.faces]
+
+    def face_normals_and_areas(self) -> tuple[np.ndarray, np.ndarray]:
+        tri = self.triangles
+        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        length = np.linalg.norm(cross, axis=1)
+        return cross / length[:, None], 0.5 * length
+
+
+@dataclass
 class Room:
     panels: list[Panel] = field(default_factory=list)
     # Axis-aligned bounds of the enclosing box, used for sanity checks and sampling.
     lo: np.ndarray = field(default_factory=lambda: np.zeros(3))
     hi: np.ndarray = field(default_factory=lambda: np.ones(3))
+    # Curved and irregular obstacles. The arm sim and web app only draw panels.
+    spheres: list[Sphere] = field(default_factory=list)
+    meshes: list[TriangleMesh] = field(default_factory=list)
 
     def sample_point_cloud(self, n: int, rng: np.random.Generator) -> np.ndarray:
         """Uniformly sample n points over all panel surfaces (area-weighted). Returns (n, 3)."""

@@ -7,6 +7,7 @@ samples alone would miss.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -210,6 +211,326 @@ def generate_stage1(out_dir: Path, cfg: TrajectoryConfig, seed: int = 0, log=pri
         "acceptance_lowest_room": float(np.min(acceptance)),
         "max_parabola_residual_m": float(residuals.max()),
         "steps": cfg.window_steps,
+        "dt": cfg.dt,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    return manifest
+
+
+# ---------------------------------------------------------------- single-bounce data
+
+BOUNCE_SPLITS = {"train": (1000, 40), "val_throws": (1000, 4), "test_rooms": (100, 20), "overfit": (1, 32)}
+CLOUD_OBJECT_SHARE = 0.4  # share of cloud points on objects, as if scanned more closely than the walls
+TARGET_OBJECT_SHARE = 0.75  # share of throws aimed at objects
+MAX_LAUNCH_SPEED = 12.0
+
+
+def sample_bounce_throws(scene, n: int, rng: np.random.Generator, cfg: TrajectoryConfig) -> tuple[dict, float]:
+    """n throws that bounce exactly once in the window, plus the acceptance rate.
+
+    Each throw is designed backwards: pick where, when, how fast and at what angle the ball hits,
+    then solve for the launch. The simulator then confirms that this is the first and only bounce.
+    """
+    from catcher.ball_sim import GRAVITY, CompiledRoom
+    from .scenes import SurfaceSampler, surface_type
+
+    sampler = SurfaceSampler(scene)
+    compiled = CompiledRoom(scene.room)
+    duration = cfg.window_steps * cfg.dt
+    times = cfg.dt * np.arange(cfg.window_steps)
+    keys = ("positions", "p0", "v0", "bounce_time", "bounce_position", "bounce_normal", "v_in", "v_out", "surface_type")
+    rows: dict[str, list] = {k: [] for k in keys}
+    tried = 0
+    while len(rows["p0"]) < n:
+        batch = 64
+        tried += batch
+        target, normal, _ = sampler.sample(batch, rng, object_share=TARGET_OBJECT_SHARE, random_side=True)
+        t_bounce = rng.uniform(0.15, 0.85, size=batch)
+        speed = rng.uniform(2.5, 9.0, size=batch)
+        cos_angle = rng.uniform(np.cos(np.radians(75.0)), 1.0, size=batch)  # uniform over the cone's solid angle
+        spin = rng.uniform(0.0, 2 * np.pi, size=batch)
+        helper = np.where(np.abs(normal[:, 2:]) < 0.9, [[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]])
+        tangent = np.cross(normal, helper)
+        tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+        other = np.cross(normal, tangent)
+        sin_angle = np.sqrt(1.0 - cos_angle**2)
+        v_in = -speed[:, None] * (cos_angle[:, None] * normal + sin_angle[:, None]
+                                  * (np.cos(spin)[:, None] * tangent + np.sin(spin)[:, None] * other))
+        v0 = v_in - GRAVITY * t_bounce[:, None]
+        p0 = target - v_in * t_bounce[:, None] + 0.5 * GRAVITY * t_bounce[:, None] ** 2
+        ok = scene.inside_room(p0, margin=0.05) & (np.linalg.norm(v0, axis=1) <= MAX_LAUNCH_SPEED)
+        for sphere in scene.room.spheres:  # the sphere test only sees hits from outside
+            ok &= np.linalg.norm(p0 - sphere.center, axis=1) > sphere.radius + 1e-6
+        for i in np.flatnonzero(ok):
+            trajectory = simulate(scene.room, p0[i], v0[i], t_end=duration, compiled=compiled)
+            if len(trajectory.bounces) != 1 or trajectory.at_rest:
+                continue
+            bounce = trajectory.bounces[0]
+            # The designed impact must be the first thing the ball hits.
+            if abs(bounce.t - t_bounce[i]) > 1e-6 or np.abs(bounce.position - target[i]).max() > 1e-5:
+                continue
+            pos, _ = trajectory.sample(times)
+            toward_ball = -np.sign(bounce.normal @ bounce.v_in) * bounce.normal
+            for key, value in zip(keys, (pos, p0[i], v0[i], bounce.t, bounce.position, toward_ball, bounce.v_in,
+                                         bounce.v_out, surface_type(bounce.surface))):
+                rows[key].append(value)
+    return {k: np.array(v[:n]) for k, v in rows.items()}, len(rows["p0"]) / tried
+
+
+def bounce_residuals(throws: dict, restitution: float, cfg: TrajectoryConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Checks from the stored arrays alone, without the simulator. Per throw:
+
+    - the largest distance (m) between the stored positions and the two parabolas implied by
+      (p0, v0) before the bounce and (bounce_position, v_out) after it;
+    - the error (m/s) in v_out against the bounce law about the stored normal.
+    """
+    g = np.array(cfg.gravity)
+    t = cfg.dt * np.arange(throws["positions"].shape[1])[None, :, None]
+    tb = throws["bounce_time"][:, None, None]
+    before = throws["p0"][:, None] + throws["v0"][:, None] * t + 0.5 * g * t**2
+    tau = t - tb
+    after = throws["bounce_position"][:, None] + throws["v_out"][:, None] * tau + 0.5 * g * tau**2
+    expected = np.where(t < tb, before, after)
+    position_error = np.linalg.norm(throws["positions"] - expected, axis=-1).max(axis=1)
+    n, v_in = throws["bounce_normal"], throws["v_in"]
+    normal_speed = np.einsum("ij,ij->i", v_in, n)[:, None]
+    law = v_in - (1.0 + restitution) * normal_speed * n
+    return position_error, np.linalg.norm(throws["v_out"] - law, axis=1)
+
+
+def _bounce_scene_job(args):
+    """One scene's cloud and throws. Runs in a worker process, so it takes and returns plain data."""
+    seed, n_throws, restitution, cfg = args
+    from catcher.room import Material
+    from .scenes import SurfaceSampler, sample_scene
+
+    rng = np.random.default_rng(seed)
+    scene = sample_scene(rng, Material("fixed", restitution=restitution, friction=0.0))
+    points, normals, types = SurfaceSampler(scene).sample(cfg.n_points, rng, object_share=CLOUD_OBJECT_SHARE)
+    throws, acceptance = sample_bounce_throws(scene, n_throws, rng, cfg)
+    room = {"points": points.astype(np.float32), "normals": normals.astype(np.float32), "point_type": types.astype(np.uint8),
+            "width": scene.width, "depth": scene.depth, "height": scene.height, "yaw": scene.yaw, "base": scene.base,
+            "objects_json": json.dumps(scene.objects)}
+    return room, throws, acceptance
+
+
+def generate_single_bounce(out_dir: Path, cfg: TrajectoryConfig, restitution: float = 0.5, seed: int = 0,
+                           workers: int = 8, splits: dict | None = None, log=print) -> dict:
+    """Write a single-bounce dataset in the same layout as generate_stage1, plus bounce metadata per throw."""
+    from multiprocessing import Pool
+    from .scenes import SURFACE_TYPES
+
+    splits = splits or BOUNCE_SPLITS
+    (out_dir / "rooms").mkdir(parents=True, exist_ok=True)
+    # val_throws shares the train scenes, so those scenes generate both splits' throws in one go.
+    groups = [("train", splits["train"][0], splits["train"][1] + splits["val_throws"][1]),
+              ("test_rooms", *splits["test_rooms"]), ("overfit", *splits["overfit"])]
+    jobs = [(name, n_throws) for name, n_scenes, n_throws in groups for _ in range(n_scenes)]
+    seeds = np.random.SeedSequence(seed).spawn(len(jobs))
+    args = [(s, n_throws, restitution, cfg) for s, (_, n_throws) in zip(seeds, jobs)]
+
+    split_names = list(splits)
+    columns: dict[str, list] = {}
+    acceptance = []
+    pool = Pool(workers) if workers > 1 else None
+    results = pool.imap(_bounce_scene_job, args, chunksize=4) if pool else map(_bounce_scene_job, args)
+    with pool or contextlib.nullcontext():
+        for room_id, (room, throws, rate) in enumerate(results):
+            name = jobs[room_id][0]
+            np.savez_compressed(out_dir / "rooms" / f"room_{room_id:04d}.npz", room_id=room_id, **room)
+            n = len(throws["p0"])
+            label = np.full(n, split_names.index(name))
+            if name == "train":  # the last few throws of each train scene are held out
+                label[splits["train"][1]:] = split_names.index("val_throws")
+            for key, value in {**throws, "room_id": np.full(n, room_id), "split": label}.items():
+                columns.setdefault(key, []).append(value)
+            acceptance.append(rate)
+            if (room_id + 1) % 200 == 0:
+                log(f"{room_id + 1}/{len(jobs)} scenes, acceptance so far {np.mean(acceptance):.1%}")
+
+    data = {k: np.concatenate(v) for k, v in columns.items()}
+    position_error, law_error = bounce_residuals(data, restitution, cfg)
+    if position_error.max() >= MAX_PARABOLA_RESIDUAL or law_error.max() >= 1e-6:
+        raise RuntimeError(f"bounce check failed: position {position_error.max()} m, bounce law {law_error.max()} m/s")
+    data["positions"] = data["positions"].astype(np.float32)
+    np.savez_compressed(out_dir / "trajectories.npz", times=cfg.dt * np.arange(cfg.window_steps),
+                        split_names=np.array(split_names), surface_names=np.array(SURFACE_TYPES), **data)
+    manifest = {
+        "seed": seed,
+        "restitution": restitution,
+        "friction": 0.0,
+        "throws": {name: int((data["split"] == i).sum()) for i, name in enumerate(split_names)},
+        "scenes": {name: n for name, n, _ in groups},
+        "bounces_by_surface": {name: int((data["surface_type"] == i).sum()) for i, name in enumerate(SURFACE_TYPES)},
+        "acceptance_mean": float(np.mean(acceptance)),
+        "acceptance_lowest_scene": float(np.min(acceptance)),
+        "max_position_residual_m": float(position_error.max()),
+        "max_bounce_law_error_m_per_s": float(law_error.max()),
+        "points_per_cloud": cfg.n_points,
+        "steps": cfg.window_steps,
+        "dt": cfg.dt,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    return manifest
+
+
+# Long clips: throws followed through many bounces, until the ball stops or the clip runs out.
+LONG_SPLITS = {"train": (3000, 40), "val_throws": (3000, 4), "test_rooms": (100, 20), "overfit": (1, 32)}
+LONG_OBJECT_SHARE = 0.6  # share of throws whose first flight is aimed at an object
+MAX_CLIP_BOUNCES = 64  # a clip ends here at the latest; also the width of the stored bounce table
+
+
+def sample_long_throws(scene, n: int, rng: np.random.Generator, steps: int, dt: float, min_bounces: int,
+                       min_steps: int) -> tuple[dict, float]:
+    """n throws followed for up to `steps` time steps, plus the acceptance rate.
+
+    Each throw starts at a random point in free space and is aimed, along a ballistic arc, at a
+    random point on a surface; whatever it hits after that is up to the scene. A clip ends when
+    the ball comes to rest (the simulator stops it dead there, which no ball does, so nothing
+    after that moment counts as data) or at the last step. `length` is its number of valid steps;
+    positions after it hold the place where the ball stopped. Clips with fewer than min_bounces bounces or shorter
+    than min_steps are dropped.
+    """
+    from catcher.ball_sim import GRAVITY, CompiledRoom
+    from .scenes import SurfaceSampler, surface_type
+
+    sampler = SurfaceSampler(scene)
+    compiled = CompiledRoom(scene.room)
+    times = dt * np.arange(steps)
+    keys = ("positions", "length", "p0", "v0", "n_bounces", "bounce_times", "bounce_surface")
+    rows: dict[str, list] = {k: [] for k in keys}
+    tried = 0
+    half = np.array([scene.width / 2, scene.depth / 2])
+    while len(rows["p0"]) < n:
+        batch = 64
+        target, _, _ = sampler.sample(batch, rng, object_share=LONG_OBJECT_SHARE)
+        local = np.column_stack([rng.uniform(-half, half, size=(batch, 2)), rng.uniform(0.3, scene.height - 0.2, size=batch)])
+        p0 = scene.to_world(local)
+        flight = rng.uniform(0.15, 0.9, size=(batch, 1))
+        v0 = (target - p0) / flight - 0.5 * GRAVITY * flight
+        speed = np.linalg.norm(v0, axis=1)
+        ok = scene.in_free_space(p0) & (speed >= 2.5) & (speed <= MAX_LAUNCH_SPEED)
+        tried += int(ok.sum())
+        for i in np.flatnonzero(ok):
+            trajectory = simulate(scene.room, p0[i], v0[i], t_end=steps * dt, max_bounces=MAX_CLIP_BOUNCES, compiled=compiled)
+            alive = trajectory.t_end if trajectory.at_rest else steps * dt
+            length = min(steps, int(np.floor(alive / dt + 1e-9)) + 1)
+            bounces = [b for b in trajectory.bounces if b.t <= (length - 1) * dt]
+            if len(bounces) < min_bounces or length < min_steps:
+                continue
+            pos, _ = trajectory.sample(times)
+            if not scene.inside_room(pos, margin=-1e-6).all():
+                continue  # the ball got out of the room: never seen, but it must not become data
+            bounce_times = np.full(MAX_CLIP_BOUNCES, np.inf)
+            bounce_surface = np.full(MAX_CLIP_BOUNCES, -1, dtype=np.int8)
+            bounce_times[:len(bounces)] = [b.t for b in bounces]
+            bounce_surface[:len(bounces)] = [surface_type(b.surface) for b in bounces]
+            for key, value in zip(keys, (pos, length, p0[i], v0[i], len(bounces), bounce_times, bounce_surface)):
+                rows[key].append(value)
+    return {k: np.array(v[:n]) for k, v in rows.items()}, len(rows["p0"]) / max(tried, 1)
+
+
+def free_flight_residual(throws: dict, dt: float, gravity) -> float:
+    """Largest departure (m) of the stored positions from free flight, away from bounces.
+
+    Three samples in a row with no bounce among them lie on one parabola, so the middle one's
+    second difference is gravity times dt squared. Needs nothing but the stored arrays.
+    """
+    positions = throws["positions"].astype(np.float64)
+    steps = positions.shape[1]
+    residual = np.linalg.norm(positions[:, 2:] - 2 * positions[:, 1:-1] + positions[:, :-2] - np.array(gravity) * dt**2, axis=-1)
+    middle = np.arange(1, steps - 1)
+    inside = middle[None, :] + 1 < throws["length"][:, None]
+    # Bounces between the first and last of the three samples, counted from the bounce table.
+    before = (throws["bounce_times"][:, None, :] <= ((middle - 1) * dt)[None, :, None]).sum(-1)
+    through = (throws["bounce_times"][:, None, :] <= ((middle + 1) * dt)[None, :, None]).sum(-1)
+    return float(residual[inside & (before == through)].max())
+
+
+def _long_scene_job(args):
+    """One scene's cloud and long clips. Runs in a worker process, so it takes and returns plain data."""
+    seed, n_throws, restitution, cfg, steps, min_bounces, min_steps = args
+    from catcher.room import Material
+    from .scenes import SurfaceSampler, sample_scene
+
+    rng = np.random.default_rng(seed)
+    scene = sample_scene(rng, Material("fixed", restitution=restitution, friction=0.0))
+    points, normals, types = SurfaceSampler(scene).sample(cfg.n_points, rng, object_share=CLOUD_OBJECT_SHARE)
+    throws, acceptance = sample_long_throws(scene, n_throws, rng, steps, cfg.dt, min_bounces, min_steps)
+    throws["residual"] = np.full(n_throws, free_flight_residual(throws, cfg.dt, cfg.gravity))
+    throws["positions"] = throws["positions"].astype(np.float32)
+    room = {"points": points.astype(np.float32), "normals": normals.astype(np.float32), "point_type": types.astype(np.uint8),
+            "width": scene.width, "depth": scene.depth, "height": scene.height, "yaw": scene.yaw, "base": scene.base,
+            "objects_json": json.dumps(scene.objects)}
+    return room, throws, acceptance
+
+
+def generate_long_clips(out_dir: Path, cfg: TrajectoryConfig, restitution: float = 0.5, seed: int = 0, workers: int = 8,
+                        splits: dict | None = None, seconds: float = 4.0, min_bounces: int = 5,
+                        min_seconds: float = 1.0, log=print) -> dict:
+    """Write a dataset of long, many-bounce clips in the layout of generate_single_bounce.
+
+    Scenes come from the same sampler and seeds. Each throw adds its valid `length` in steps and
+    a table of its bounces (time and kind of surface) in place of the single-bounce columns.
+    """
+    from multiprocessing import Pool
+    from .scenes import SURFACE_TYPES
+
+    splits = splits or LONG_SPLITS
+    steps = round(seconds / cfg.dt)
+    (out_dir / "rooms").mkdir(parents=True, exist_ok=True)
+    # val_throws shares the train scenes, so those scenes generate both splits' throws in one go.
+    groups = [("train", splits["train"][0], splits["train"][1] + splits["val_throws"][1]),
+              ("test_rooms", *splits["test_rooms"]), ("overfit", *splits["overfit"])]
+    jobs = [(name, n_throws) for name, n_scenes, n_throws in groups for _ in range(n_scenes)]
+    seeds = np.random.SeedSequence(seed).spawn(len(jobs))
+    args = [(s, n_throws, restitution, cfg, steps, min_bounces, round(min_seconds / cfg.dt))
+            for s, (_, n_throws) in zip(seeds, jobs)]
+
+    split_names = list(splits)
+    columns: dict[str, list] = {}
+    acceptance = []
+    pool = Pool(workers) if workers > 1 else None
+    results = pool.imap(_long_scene_job, args, chunksize=4) if pool else map(_long_scene_job, args)
+    with pool or contextlib.nullcontext():
+        for room_id, (room, throws, rate) in enumerate(results):
+            name = jobs[room_id][0]
+            np.savez_compressed(out_dir / "rooms" / f"room_{room_id:04d}.npz", room_id=room_id, **room)
+            n = len(throws["p0"])
+            label = np.full(n, split_names.index(name))
+            if name == "train":  # the last few throws of each train scene are held out
+                label[splits["train"][1]:] = split_names.index("val_throws")
+            for key, value in {**throws, "room_id": np.full(n, room_id), "split": label}.items():
+                columns.setdefault(key, []).append(value)
+            acceptance.append(rate)
+            if (room_id + 1) % 200 == 0:
+                log(f"{room_id + 1}/{len(jobs)} scenes, acceptance so far {np.mean(acceptance):.1%}")
+
+    data = {k: np.concatenate(v) for k, v in columns.items()}
+    residual = float(data.pop("residual").max())
+    if residual >= MAX_PARABOLA_RESIDUAL:
+        raise RuntimeError(f"free-flight check failed: {residual} m")
+    np.savez_compressed(out_dir / "trajectories.npz", times=cfg.dt * np.arange(steps), split_names=np.array(split_names),
+                        surface_names=np.array(SURFACE_TYPES), **data)
+    surfaces = data["bounce_surface"]
+    alive = data["length"] * cfg.dt
+    manifest = {
+        "kind": "long_clips",
+        "seed": seed,
+        "restitution": restitution,
+        "friction": 0.0,
+        "throws": {name: int((data["split"] == i).sum()) for i, name in enumerate(split_names)},
+        "scenes": {name: n for name, n, _ in groups},
+        "seconds_per_clip": {"shortest": float(alive.min()), "median": float(np.median(alive)), "longest": float(alive.max()),
+                             "share_at_least_3": float((alive >= 3.0).mean())},
+        "bounces_per_clip": {"fewest": int(data["n_bounces"].min()), "median": float(np.median(data["n_bounces"])),
+                             "most": int(data["n_bounces"].max())},
+        "bounces_by_surface": {name: int((surfaces == i).sum()) for i, name in enumerate(SURFACE_TYPES)},
+        "first_bounce_by_surface": {name: int((surfaces[:, 0] == i).sum()) for i, name in enumerate(SURFACE_TYPES)},
+        "acceptance_mean": float(np.mean(acceptance)),
+        "max_free_flight_residual_m": residual,
+        "points_per_cloud": cfg.n_points,
+        "steps": steps,
         "dt": cfg.dt,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))

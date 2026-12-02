@@ -79,10 +79,67 @@ uv run python scripts/train_trajectory.py --split train --steps 20000 --name e2 
 uv run python scripts/animate_prediction.py --run e2 --split test_rooms --n 3   # GIFs of predictions over time
 ```
 
+### Single-bounce data (one fixed elasticity, varied geometry)
+
+```bash
+uv run python scripts/generate_bounce_data.py                # data/bounce_e05: 46k throws, 1,101 scenes, e = 0.5
+uv run python scripts/plot_bounce_data.py                    # picture of random scenes with their throws
+uv run python scripts/train_trajectory.py --data data/bounce_e05 --split train --steps 12000 \
+    --n-patches 256 --patch-centers density --use-normals --rooms-per-batch 16 --name bounce_e05_normals
+uv run python scripts/animate_prediction.py --run bounce_e05_normals --split test_rooms --n 3
+```
+
+Each scene is a random box room holding 0-4 objects: spheres (some half-buried, as domes), boxes,
+tables with legs, tilted boards and lumpy blob meshes (`catcher/trajectory/scenes.py`). The simulator
+handles spheres and triangle meshes exactly, alongside flat panels. Every surface has the same
+elasticity and no friction. Each throw bounces exactly once in its 1 s window; it is designed
+backwards from a chosen impact point, time, speed and angle, then confirmed in the simulator.
+
+About 40% of each 8,192-point cloud lies on objects, as if they were scanned more closely than the
+walls. `--patch-centers density` then gives those dense regions many small patches (about 14 cm
+across, against 50 cm on walls). Training reports error separately for the part of a prediction
+after a bounce that is still ahead (`ahead_post_rmse`), against a parabola fit that ignores the
+walls (`ahead_post_baseline_rmse`), and per surface type (`surface_<type>_post_rmse`).
+
 Training logs to Weights & Biases (project `robot-catcher`) if you've run `uv run wandb login`,
 and otherwise saves the log locally for a later `wandb sync`. Pass `--wandb disabled` to turn it off.
 Results go to `outputs/trajectory/<name>/`: `model.pt` when finished, `latest.pt` at every evaluation,
 and `metrics.json` with the per-horizon numbers.
+
+### Furnished rooms (realistic objects, material-dependent bounce, long clips)
+
+```bash
+uv run python scripts/generate_furnished.py --out data/furnished_small --train-scenes 300 --test-scenes 30 --shard-size 100
+uv run python scripts/train_trajectory.py --data data/furnished_small --steps 20000 --history-sampling clip \
+    --time-frequencies 8 --max-history 0 --future-chunks 60 --horizon-start 10 --n-patches 512 \
+    --patch-centers density --use-normals --position-frequencies 8 --nll-beta 0.5 --rooms-per-batch 16 --name furnished_small
+```
+
+`catcher/trajectory/furnished.py` builds rooms out of 26 kinds of object (tables, sofas, beds, shelves,
+rugs, curtains, plants, stairs, ...), sometimes with an alcove, a cut-off corner or a sloped ceiling.
+Every part is made of one of 30 materials, and the material sets the bounce: restitution from about
+0.05 (pillows, curtains) to 0.9 (a trampoline), for a tennis ball. What an object is decides what it
+is likely made of (a sofa is upholstered; a box is cardboard, plastic, wood or foam), and each object
+draws its own value within its material's range. The model is given shapes only, so it has to learn
+that prior and then correct it from the bounces it watches. Floors are the clearest case: carpet and
+concrete look the same in a point cloud.
+
+A clip is one throw followed for up to 6 s, until the ball stops bouncing. The full dataset is
+100,000 scenes with 40 clips each, made in shards on the cluster (`cluster/generate_furnished.sbatch`,
+then `cluster/pack_furnished.sbatch`). It has three test sets of 500 unseen scenes:
+
+- `test_rooms`: new rooms from the same recipe.
+- `test_objects`: rooms furnished only with six kinds of object never used in training (bench,
+  ottoman, traffic cone, ladder, arch, ring).
+- `test_materials`: every part made of a random material, so shape says nothing about bounce.
+
+Scores are split by how lively the next surface is, by shell or furniture, and by whether the ball
+has already bounced off that material. Each test set is also scored a second time with every
+earlier bounce hidden from the model (`<set>_last_flight_only`): the gap on the `watched_*` numbers
+is what watching earlier bounces was worth.
+
+`cluster/train_furnished.sbatch` trains the large model (width 512, 12 decoder layers, about 60 M
+parameters) on two H200 GPUs in half precision, as a chain of 6-hour jobs that resume each other.
 
 ## Conventions
 
